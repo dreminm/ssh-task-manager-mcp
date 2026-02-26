@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Optional
 
 import asyncssh
 
 from .config import NodeConfig
 
+# Recreate connections older than this (seconds)
+_MAX_CONN_AGE = 600  # 10 minutes
+
 
 class SSHPool:
-    """Async SSH connection pool. One connection per (host, port, user), multiplexed channels."""
+    """Async SSH connection pool. One connection per (host, port, user), with TTL."""
 
     def __init__(self, default_key: Optional[str] = None):
         self._connections: dict[str, asyncssh.SSHClientConnection] = {}
+        self._conn_created: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._global_lock = asyncio.Lock()
         self._default_key = default_key
@@ -42,17 +47,28 @@ class SSHPool:
             kwargs["agent_path"] = None  # IdentitiesOnly=yes: don't use ssh-agent
         return await asyncssh.connect(**kwargs)
 
+    def _close_conn(self, key: str) -> None:
+        """Remove and close a connection by key. Cancels keepalive and closes transport."""
+        conn = self._connections.pop(key, None)
+        self._conn_created.pop(key, None)
+        if conn is not None and not conn.is_closed:
+            conn.close()
+
     async def get(self, node: NodeConfig) -> asyncssh.SSHClientConnection:
         key = self._conn_key(node)
         lock = await self._get_lock(key)
         async with lock:
             conn = self._connections.get(key)
-            if conn is not None and not conn.is_closed:
-                return conn
             if conn is not None:
-                self._connections.pop(key, None)
+                age = time.monotonic() - self._conn_created.get(key, 0)
+                if conn.is_closed or age > _MAX_CONN_AGE:
+                    self._close_conn(key)
+                    conn = None
+            if conn is not None:
+                return conn
             conn = await self._connect(node)
             self._connections[key] = conn
+            self._conn_created[key] = time.monotonic()
             return conn
 
     async def run(
@@ -74,7 +90,7 @@ class SSHPool:
             asyncssh.Error,
         ):
             key = self._conn_key(node)
-            self._connections.pop(key, None)
+            self._close_conn(key)
             conn = await self.get(node)
             return await conn.run(command, timeout=timeout, check=check)
 
@@ -86,7 +102,6 @@ class SSHPool:
             return False
 
     async def close_all(self):
-        for conn in self._connections.values():
-            conn.close()
-        self._connections.clear()
+        for key in list(self._connections):
+            self._close_conn(key)
         self._locks.clear()
