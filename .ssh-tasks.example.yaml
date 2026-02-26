@@ -1,0 +1,16 @@
+# Place this file as .ssh-tasks.yaml in your project root.
+# Managed via the remote_sync_config tool — no need to edit manually.
+
+remote_dir: /home/user/project
+
+exclude:
+  - .git/
+  - __pycache__/
+  - .venv/
+  - "*.pyc"
+  - .env
+  - node_modules/
+  - "*.egg-info/"
+  - .mypy_cache/
+  - wandb/
+  - outputs/
